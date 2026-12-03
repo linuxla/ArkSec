@@ -372,7 +372,7 @@ flowchart LR
   end
   PT1 --> PT2 --> BASE
   CA1 --> CA2 --> BASE
-  BASE -->|"finding 统一登记"| POOL[("漏洞管理池<br/>渗透 + 审计双来源")]
+  BASE -->|finding 统一登记| POOL[("漏洞管理池<br/>渗透 + 审计双来源")]
 ```
 
 ### 总体分层
@@ -564,7 +564,7 @@ flowchart TB
     E["执行视角<br/>入口/接口清点 → 权限判定 → 追数据流到危险 Sink"]
     A["审计视角<br/>对抗式自检：换入口/换证据证实或证伪"]
     P --> E --> A
-    A -.|"新路线 / 封锁路线"| P
+    A -. 新路线/封锁路线 .-> P
   end
   subgraph TOOLS["工具面（codeaudit_tools.go 强制收敛）"]
     direction LR
@@ -582,7 +582,7 @@ flowchart TB
   SRC --> P
   SOLO --> LOC
   SOLO --> PLAT
-  DENY ==>|"启动时剥离出网与执行能力"| SOLO
+  DENY ==>|启动时剥离出网与执行能力| SOLO
   PLAT --> EP
   PLAT --> FD
   FD --> RPT
