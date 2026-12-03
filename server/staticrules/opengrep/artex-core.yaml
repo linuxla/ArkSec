@@ -1,0 +1,319 @@
+# ARTEX 内置 OpenGrep 规则集（离线可用 · 随二进制发布）
+#
+# 设计原则（误报治理）：
+#   - 只收录「构造即危险」的高置信模式（字符串拼接进 SQL/命令、eval 外部输入、
+#     不安全反序列化、弱哈希、TLS 校验关闭、直达回显的输入源）；
+#   - 全部规则 metadata.confidence=HIGH，metadata.cwe 与本系统指纹去重键对齐，
+#     LLM 对同一 sink 的报告由指纹去重兜底不重复入库；
+#   - 兜底兜不了的动态可达性由富化阶段三路证伪链复核。
+rules:
+  # ---- 注入：SQL ------------------------------------------------------------
+  - id: artex.go.sql-concat
+    message: SQL 语句由字符串拼接或 fmt.Sprintf 构造，外部输入可注入 SQL
+    severity: ERROR
+    languages: [go]
+    metadata:
+      title: "Go SQL 字符串拼接注入"
+      category: "注入"
+      cwe: "CWE-89"
+      confidence: HIGH
+    patterns:
+      - pattern-either:
+          - pattern: $DB.Query($Q + $X, ...)
+          - pattern: $DB.QueryRow($Q + $X, ...)
+          - pattern: $DB.Exec($Q + $X, ...)
+          - pattern: $DB.Query(fmt.Sprintf(...), ...)
+          - pattern: $DB.Exec(fmt.Sprintf(...), ...)
+          - pattern: $DB.QueryRow(fmt.Sprintf(...), ...)
+
+  - id: artex.py.sql-concat
+    message: SQL 语句由字符串拼接 / % 格式化 / f-string / format 构造，外部输入可注入 SQL
+    severity: ERROR
+    languages: [python]
+    metadata:
+      title: "Python SQL 字符串拼接注入"
+      category: "注入"
+      cwe: "CWE-89"
+      confidence: HIGH
+    patterns:
+      - pattern-either:
+          - pattern: $CUR.execute("..." + $X)
+          - pattern: $CUR.execute("..." % $X)
+          - pattern: $CUR.execute(f"...{$X}...")
+          - pattern: $CUR.execute("...".format(...))
+          - pattern: $CUR.executemany("..." + $X, ...)
+
+  - id: artex.java.sql-concat
+    message: JDBC 查询由字符串拼接构造，外部输入可注入 SQL
+    severity: ERROR
+    languages: [java]
+    metadata:
+      title: "Java JDBC 字符串拼接注入"
+      category: "注入"
+      cwe: "CWE-89"
+      confidence: HIGH
+    patterns:
+      - pattern-either:
+          - pattern: $ST.executeQuery($Q + $X)
+          - pattern: $ST.executeUpdate($Q + $X)
+          - pattern: $ST.executeQuery(String.format(...))
+          - pattern: $ST.executeUpdate(String.format(...))
+
+  - id: artex.php.sql-query
+    message: mysqli/PDO 查询由变量插值或拼接构造，外部输入可注入 SQL
+    severity: ERROR
+    languages: [php]
+    metadata:
+      title: "PHP SQL 拼接注入"
+      category: "注入"
+      cwe: "CWE-89"
+      confidence: HIGH
+    patterns:
+      - pattern-either:
+          - pattern: mysqli_query($C, $Q . $X)
+          - pattern: $C->query($Q . $X)
+          - pattern: $C->query("$Q$X")
+
+  - id: artex.js.sql-concat
+    message: SQL 查询由字符串拼接或模板字面量插值构造，外部输入可注入 SQL
+    severity: ERROR
+    languages: [javascript, typescript]
+    metadata:
+      title: "JS/TS SQL 字符串拼接注入"
+      category: "注入"
+      cwe: "CWE-89"
+      confidence: HIGH
+    patterns:
+      - pattern-either:
+          - pattern: $DB.query("..." + $X, ...)
+          - pattern: $DB.execute("..." + $X, ...)
+          - pattern: $DB.query(`...${...}...`, ...)
+          - pattern: $DB.execute(`...${...}...`, ...)
+
+  # ---- 注入：命令 ------------------------------------------------------------
+  - id: artex.go.exec-concat
+    message: exec.Command 参数由字符串拼接或 fmt.Sprintf 构造，外部输入可注入命令
+    severity: ERROR
+    languages: [go]
+    metadata:
+      title: "Go 命令注入（拼接构造）"
+      category: "注入"
+      cwe: "CWE-78"
+      confidence: HIGH
+    patterns:
+      - pattern-either:
+          - pattern: exec.Command($CMD + $X, ...)
+          - pattern: exec.Command(fmt.Sprintf(...), ...)
+          - pattern: exec.CommandContext($CTX, $CMD + $X, ...)
+          - pattern: exec.CommandContext($CTX, fmt.Sprintf(...), ...)
+
+  - id: artex.py.shell-true
+    message: subprocess shell=True / os.system / os.popen 执行字符串命令，存在命令注入面
+    severity: ERROR
+    languages: [python]
+    metadata:
+      title: "Python Shell 命令注入面"
+      category: "注入"
+      cwe: "CWE-78"
+      confidence: HIGH
+    patterns:
+      - pattern-either:
+          - pattern: subprocess.call($CMD, shell=True, ...)
+          - pattern: subprocess.run($CMD, shell=True, ...)
+          - pattern: subprocess.check_output($CMD, shell=True, ...)
+          - pattern: subprocess.Popen($CMD, shell=True, ...)
+          - pattern: os.system($CMD)
+          - pattern: os.popen($CMD)
+
+  - id: artex.java.runtime-exec
+    message: Runtime.exec 参数由拼接或格式化构造，外部输入可注入命令
+    severity: ERROR
+    languages: [java]
+    metadata:
+      title: "Java Runtime 命令注入（拼接构造）"
+      category: "注入"
+      cwe: "CWE-78"
+      confidence: HIGH
+    patterns:
+      - pattern-either:
+          - pattern: Runtime.getRuntime().exec($CMD + $X)
+          - pattern: Runtime.getRuntime().exec(String.format(...))
+          - pattern: Runtime.getRuntime().exec($CMD + $X, ...)
+
+  # ---- 代码执行 / 反序列化 ---------------------------------------------------
+  - id: artex.py.eval-external
+    message: 对表达式调用 eval/exec，输入含外部数据时等于任意代码执行
+    severity: ERROR
+    languages: [python]
+    metadata:
+      title: "Python eval/exec 动态执行"
+      category: "代码执行"
+      cwe: "CWE-95"
+      confidence: HIGH
+    patterns:
+      - pattern-either:
+          - pattern: eval($X)
+          - pattern: exec($X)
+      - pattern-not: eval("...")
+      - pattern-not: eval('...')
+      - pattern-not: exec("...")
+      - pattern-not: exec('...')
+
+  - id: artex.js.eval-external
+    message: 对表达式调用 eval，输入含外部数据时等于任意代码执行
+    severity: ERROR
+    languages: [javascript, typescript]
+    metadata:
+      title: "JS eval 动态执行"
+      category: "代码执行"
+      cwe: "CWE-95"
+      confidence: HIGH
+    patterns:
+      - pattern: eval($X)
+      - pattern-not: eval("...")
+      - pattern-not: eval('...')
+
+  - id: artex.py.yaml-unsafe-load
+    message: yaml.load 未指定 SafeLoader，可反序列化为任意 Python 对象
+    severity: ERROR
+    languages: [python]
+    metadata:
+      title: "PyYAML 不安全反序列化"
+      category: "反序列化"
+      cwe: "CWE-502"
+      confidence: HIGH
+    patterns:
+      - pattern: yaml.load($X)
+
+  - id: artex.py.pickle-loads
+    message: pickle.loads 反序列化不可信数据可导致任意代码执行
+    severity: ERROR
+    languages: [python]
+    metadata:
+      title: "Pickle 不安全反序列化"
+      category: "反序列化"
+      cwe: "CWE-502"
+      confidence: HIGH
+    patterns:
+      - pattern: pickle.loads($X)
+
+  - id: artex.java.objectinputstream
+    message: ObjectInputStream.readObject 反序列化不可信数据可导致任意代码执行
+    severity: ERROR
+    languages: [java]
+    metadata:
+      title: "Java 原生反序列化"
+      category: "反序列化"
+      cwe: "CWE-502"
+      confidence: HIGH
+    patterns:
+      - pattern: (ObjectInputStream $O).readObject(...)
+
+  - id: artex.php.unserialize
+    message: unserialize 反序列化不可信数据可触发 POP 链任意代码执行
+    severity: ERROR
+    languages: [php]
+    metadata:
+      title: "PHP unserialize 反序列化"
+      category: "反序列化"
+      cwe: "CWE-502"
+      confidence: HIGH
+    patterns:
+      - pattern: unserialize($X)
+
+  # ---- Web 输入直达危险汇聚 --------------------------------------------------
+  - id: artex.php.echo-request
+    message: 超全局数组内容未经转义直接回显，存在反射型 XSS
+    severity: ERROR
+    languages: [php]
+    metadata:
+      title: "PHP 请求参数直接回显 XSS"
+      category: "XSS"
+      cwe: "CWE-79"
+      confidence: HIGH
+    patterns:
+      - pattern-either:
+          - pattern: echo $_GET[$K];
+          - pattern: echo $_POST[$K];
+          - pattern: echo $_REQUEST[$K];
+          - pattern: echo $_SERVER[$K];
+          - pattern: print($_GET[$K]);
+          - pattern: print($_POST[$K]);
+          - pattern: print($_REQUEST[$K]);
+
+  - id: artex.go.path-join-request
+    message: filepath.Join 的路径片段来自 HTTP 请求参数，../ 可逃逸出根目录造成任意文件读取
+    severity: ERROR
+    languages: [go]
+    metadata:
+      title: "Go 路径穿越（请求参数拼接路径）"
+      category: "路径穿越"
+      cwe: "CWE-22"
+      confidence: HIGH
+    patterns:
+      - pattern-either:
+          - pattern: filepath.Join($BASE, $R.FormValue(...))
+          - pattern: filepath.Join($BASE, $R.URL.Query().Get(...))
+          - pattern: filepath.Join($BASE, $R.PathValue(...))
+          - pattern: filepath.Join($BASE, $R.Header.Get(...))
+          - pattern: os.ReadFile($R.FormValue(...))
+          - pattern: os.ReadFile($R.URL.Query().Get(...))
+
+  - id: artex.go.tls-insecure
+    message: InsecureSkipVerify=true 关闭服务端证书校验，连接可被中间人劫持
+    severity: WARNING
+    languages: [go]
+    metadata:
+      title: "Go TLS 证书校验关闭"
+      category: "不安全配置"
+      cwe: "CWE-295"
+      confidence: HIGH
+    patterns:
+      - pattern: "tls.Config{..., InsecureSkipVerify: true, ...}"
+
+  - id: artex.py.tls-verify-off
+    message: requests 请求 verify=False 关闭证书校验，连接可被中间人劫持
+    severity: WARNING
+    languages: [python]
+    metadata:
+      title: "Python TLS 证书校验关闭"
+      category: "不安全配置"
+      cwe: "CWE-295"
+      confidence: HIGH
+    patterns:
+      - pattern-either:
+          - pattern: requests.get(..., verify=False, ...)
+          - pattern: requests.post(..., verify=False, ...)
+          - pattern: requests.request(..., verify=False, ...)
+
+  # ---- 弱加密 ----------------------------------------------------------------
+  - id: artex.go.weak-hash
+    message: 使用 MD5/SHA1/DES 等已不安全的算法，不应用于密码散列或签名
+    severity: WARNING
+    languages: [go]
+    metadata:
+      title: "Go 弱哈希/弱加密算法"
+      category: "弱加密"
+      cwe: "CWE-327"
+      confidence: HIGH
+    patterns:
+      - pattern-either:
+          - pattern: md5.New()
+          - pattern: md5.Sum(...)
+          - pattern: sha1.New()
+          - pattern: sha1.Sum(...)
+          - pattern: des.NewCipher(...)
+
+  - id: artex.py.weak-hash
+    message: 使用 MD5/SHA1 等已不安全的算法，不应用于密码散列或签名
+    severity: WARNING
+    languages: [python]
+    metadata:
+      title: "Python 弱哈希算法"
+      category: "弱加密"
+      cwe: "CWE-327"
+      confidence: HIGH
+    patterns:
+      - pattern-either:
+          - pattern: hashlib.md5(...)
+          - pattern: hashlib.sha1(...)
