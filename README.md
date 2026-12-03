@@ -70,6 +70,18 @@ AI 自主渗透测试系统（Go 后端 + Next.js 前端）
 | :---: | :---: |
 | ![拦截](screenshots/intercept.png) | ![日志](screenshots/logs.png) |
 
+| 代码审计（分析项目） | 分析项目 · 威胁建模 |
+| :---: | :---: |
+| ![代码审计](screenshots/fenxixiangmu.png) | ![威胁建模](screenshots/fenxixiangmu1.png) |
+
+| 分析项目 · 组件清单 |
+| :---: |
+| ![组件清单](screenshots/fenxixiangmu2.png) |
+
+| 漏洞管理 | 漏洞管理 · 漏洞证据 |
+| :---: | :---: |
+| ![漏洞管理](screenshots/bug.png) | ![漏洞证据](screenshots/bug1.png) |
+
 
 ---
 
