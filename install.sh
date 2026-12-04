@@ -6,6 +6,22 @@ cd "$(cd "$(dirname "$0")" && pwd)"
 info(){ printf '\033[36m[*]\033[0m %s\n' "$*"; }
 ok(){   printf '\033[32m[+]\033[0m %s\n' "$*"; }
 warn(){ printf '\033[33m[!]\033[0m %s\n' "$*"; }
+# gh_curl：GitHub 下载加固（审计加固配套）。--http1.1 规避 GitHub 边缘节点
+# HTTP/2 stream reset（curl 92）；加超时与重试；ARTEX_GH_MIRROR 为镜像前缀
+# （实测可用：https://gh-proxy.com/ ，拼在完整 URL 前），弱网环境可自配。
+gh_curl(){ curl -fsSL --http1.1 --retry 3 --retry-delay 2 --connect-timeout 15 "$@"; }
+# tool_ready：随仓库内置的工具先补可执行位再冒烟校验，损坏/架构不符时移除，
+# 让后续分支自然接管（PATH 复用 → 在线下载），避免坏文件被当成"已就绪"。
+tool_ready(){ # $1=路径 $2=冒烟参数
+  [ -f "$1" ] || return 1
+  chmod +x "$1" 2>/dev/null || true
+  if "$1" $2 >/dev/null 2>&1; then
+    return 0
+  fi
+  warn "$1 冒烟校验失败（损坏或架构不符），移除后走在线安装"
+  rm -f "$1"
+  return 1
+}
 die(){  printf '\033[31m[x]\033[0m %s\n' "$*" >&2; exit 1; }
 ask(){  local p="$1" d="${2:-}" a; read -rp "$p${d:+ [$d]}: " a; echo "${a:-$d}"; }
 # 敏感输入不回显终端（read -s），返回值经 stdout 捕获
@@ -98,12 +114,12 @@ if [ "$(printf '%s\n' "$GOMIN" "$GOVER" | sort -V | head -n1)" != "$GOMIN" ]; th
 fi
 ok "Go: go$GOVER"
 
-# osv-scanner：SCA 双引擎的第二数据源。缺失时经 Go 模块代理安装到 bin/，
-# 失败只警告（后端自动降级为仅 OSV API 直连，不阻塞启动）。
+# osv-scanner：SCA 双引擎的第二数据源。仓库 bin/ 已内置（离线优先），缺失时经
+# Go 模块代理安装到 bin/，失败只警告（后端自动降级为仅 OSV API 直连，不阻塞启动）。
 OSV_SCANNER_VER="${ARTEX_OSV_SCANNER_VER:-v2.7.1}"
 mkdir -p bin
-if [ -x bin/osv-scanner ]; then
-  ok "osv-scanner 已就绪：bin/osv-scanner"
+if tool_ready bin/osv-scanner --version; then
+  ok "osv-scanner 已就绪（随仓库内置）：bin/osv-scanner"
 elif command -v osv-scanner >/dev/null 2>&1; then
   ok "osv-scanner 已就绪（PATH）"
 else
@@ -116,13 +132,13 @@ else
   fi
 fi
 
-# gitleaks：审计主链的硬编码凭据确定性引擎（Gitleaks 接入）。缺失时从 GitHub
-# Releases 下载到 bin/，失败只警告（后端自动跳过硬编码凭据扫描，不阻塞启动）。
+# gitleaks：审计主链的硬编码凭据确定性引擎（Gitleaks 接入）。仓库 bin/ 已内置
+# （离线优先），缺失时从 GitHub Releases 下载到 bin/（支持 ARTEX_GH_MIRROR 镜像），
+# 失败只警告（后端自动跳过硬编码凭据扫描，不阻塞启动）。
 GITLEAKS_VER="${ARTEX_GITLEAKS_VER:-8.30.1}"
-if [ -x bin/gitleaks ]; then
-  ok "gitleaks 已就绪：bin/gitleaks"
-elif command -v gitleaks >/dev/null 2>&1; then
-  ok "gitleaks 已就绪（PATH）"
+GL_MIRROR="${ARTEX_GH_MIRROR:-}"
+if tool_ready bin/gitleaks version; then
+  ok "gitleaks 已就绪（随仓库内置）：bin/gitleaks"
 else
   ARCH="$(uname -m)"
   case "$ARCH" in
@@ -130,9 +146,13 @@ else
     aarch64|arm64) GL_ASSET="gitleaks_${GITLEAKS_VER}_linux_arm64.tar.gz" ;;
     *) GL_ASSET="" ;;
   esac
-  if [ -n "$GL_ASSET" ]; then
-    info "安装 gitleaks ${GITLEAKS_VER}（审计硬编码凭据引擎，GitHub Releases）…"
-    if curl -fsSL "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VER}/${GL_ASSET}" \
+  if [ -f bin/gitleaks ] && command -v gitleaks >/dev/null 2>&1; then
+    ok "gitleaks 已就绪（PATH）"  # 内置文件损坏但 PATH 有替代
+  elif [ -x bin/gitleaks ]; then
+    ok "gitleaks 已就绪：bin/gitleaks"
+  elif [ -n "$GL_ASSET" ]; then
+    info "安装 gitleaks ${GITLEAKS_VER}（审计硬编码凭据引擎，GitHub Releases${GL_MIRROR:+，经镜像 ARTEX_GH_MIRROR}）…"
+    if gh_curl "${GL_MIRROR}https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VER}/${GL_ASSET}" \
         | tar -xz -C /tmp gitleaks 2>/tmp/artex-gitleaks-install.log && mv /tmp/gitleaks bin/gitleaks; then
       chmod +x bin/gitleaks
       ok "gitleaks 安装完成：bin/gitleaks"
@@ -145,12 +165,12 @@ else
 fi
 
 # opengrep：审计主链的语义 SAST 确定性引擎（OpenGrep 接入，配内置规则集）。
-# manylinux 单文件二进制（内嵌 Python CLI）下载到 bin/，失败只警告。
+# manylinux 单文件二进制（内嵌 Python CLI）。仓库 bin/ 已内置（离线优先），缺失时
+# 下载到 bin/（支持 ARTEX_GH_MIRROR 镜像），失败只警告。
 OPENGREP_VER="${ARTEX_OPENGREP_VER:-v1.32.0}"
-if [ -x bin/opengrep ]; then
-  ok "opengrep 已就绪：bin/opengrep"
-elif command -v opengrep >/dev/null 2>&1; then
-  ok "opengrep 已就绪（PATH）"
+OG_MIRROR="${ARTEX_GH_MIRROR:-}"
+if tool_ready bin/opengrep --version; then
+  ok "opengrep 已就绪（随仓库内置）：bin/opengrep"
 else
   ARCH="$(uname -m)"
   case "$ARCH" in
@@ -158,9 +178,13 @@ else
     aarch64|arm64) OG_ASSET="opengrep_manylinux_aarch64" ;;
     *) OG_ASSET="" ;;
   esac
-  if [ -n "$OG_ASSET" ]; then
-    info "安装 opengrep ${OPENGREP_VER}（审计语义 SAST 引擎，GitHub Releases）…"
-    if curl -fsSL -o bin/opengrep "https://github.com/opengrep/opengrep/releases/download/${OPENGREP_VER}/${OG_ASSET}" 2>/tmp/artex-og-install.log; then
+  if [ -f bin/opengrep ] && command -v opengrep >/dev/null 2>&1; then
+    ok "opengrep 已就绪（PATH）"
+  elif [ -x bin/opengrep ]; then
+    ok "opengrep 已就绪：bin/opengrep"
+  elif [ -n "$OG_ASSET" ]; then
+    info "安装 opengrep ${OPENGREP_VER}（审计语义 SAST 引擎，GitHub Releases${OG_MIRROR:+，经镜像 ARTEX_GH_MIRROR}）…"
+    if gh_curl -o bin/opengrep "${OG_MIRROR}https://github.com/opengrep/opengrep/releases/download/${OPENGREP_VER}/${OG_ASSET}" 2>/tmp/artex-og-install.log; then
       chmod +x bin/opengrep
       ok "opengrep 安装完成：bin/opengrep"
     else

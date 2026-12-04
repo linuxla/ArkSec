@@ -1,2 +1,7 @@
 *.bat text eol=crlf
 *.sh  text eol=lf
+# 审计引擎内置二进制（bin/）：禁止 EOL 转换与 diff 合并，防止 checkout 损坏
+bin/gitleaks    binary
+bin/osv-scanner binary
+bin/opengrep    binary
+bin/*.gz        binary
