@@ -39,6 +39,18 @@ func customToolExecDisabled() bool {
 	return v == "1" || strings.EqualFold(v, "true")
 }
 
+// V-01 加固：script 类工具默认在 Docker 沙箱容器内执行（复用 artex-sandbox 镜像，
+// 与 PoC 沙箱同级隔离：只读 rootfs / cap-drop=ALL / 非 root / 网络默认全隔离），
+// 宿主 Python 直执行（可读整个宿主文件系统、继承服务进程身份）降级为显式 opt-in，
+// 供无 Docker 或确需直读工作区文件的部署使用。会话劫持的收益因此从「服务器接管」
+// 收敛为「沙箱内代码执行」。
+const envCustomToolHostExec = "ARTEX_CUSTOM_TOOL_HOST_EXEC"
+
+func customToolHostExecAllowed() bool {
+	v := strings.ToLower(strings.TrimSpace(os.Getenv(envCustomToolHostExec)))
+	return v == "1" || v == "true" || v == "yes" || v == "on"
+}
+
 // ---------- 自定义工具 CRUD ----------
 
 type customToolReq struct {
@@ -239,6 +251,9 @@ type commandExec struct {
 type scriptExec struct {
 	Code      string `json:"code"`
 	TimeoutMs int    `json:"timeout_ms"`
+	// SandboxNetwork 控制沙箱网络：none（默认，全隔离）| intranet（专用内网网络
+	// artex-sandbox，RFC1918 出联）。仅沙箱通道生效。
+	SandboxNetwork string `json:"sandbox_network"`
 }
 type httpExec struct {
 	Method            string            `json:"method"`
@@ -375,20 +390,46 @@ func (s *Server) runScriptTool(ctx context.Context, key string, execRaw json.Raw
 	if strings.TrimSpace(spec.Code) == "" {
 		return actool.Errorf("script code 为空"), nil
 	}
-	interp := s.pythonInterpreter()
-	if interp == "" {
-		return actool.Errorf("未配置且未检测到 python 解释器(在系统配置里设置)"), nil
+	timeout := timeoutOr(spec.TimeoutMs, 120000)
+
+	// V-01 加固：默认走 Docker 沙箱通道；宿主 Python 直执行需显式 opt-in。
+	if customToolHostExecAllowed() {
+		interp := s.pythonInterpreter()
+		if interp == "" {
+			return actool.Errorf("未配置且未检测到 python 解释器(在系统配置里设置)"), nil
+		}
+		log.Printf("[custom-tool][audit] script 执行 key=%s channel=host-python (opt-in %s=1)", key, envCustomToolHostExec)
+		workDir := s.m.dir
+		var sessionEnv []string
+		if tc != nil {
+			if tc.WorkingDir != "" {
+				workDir = tc.WorkingDir
+			}
+			sessionEnv = tc.Env
+		}
+		body, err := execPython(ctx, interp, key, spec.Code, params, workDir, sessionEnv, timeout)
+		if err != nil {
+			return actool.Errorf(err.Error()), nil
+		}
+		return actool.Text(actool.Capture(tc, body)), nil
 	}
-	log.Printf("[custom-tool][audit] script 执行 key=%s (python)", key)
-	workDir := s.m.dir
+
+	if !sbDockerAvailable() {
+		return actool.Errorf("宿主 Docker 不可用，script 工具默认在沙箱容器内执行；请安装/启动 Docker，或设 " + envCustomToolHostExec + "=1 显式回退宿主执行"), nil
+	}
+	if !sbImageReady() {
+		return actool.Errorf(fmt.Sprintf("沙箱镜像 %s 不存在（docker build /opt/artex-sandbox），或设 %s=1 显式回退宿主执行", sbImage, envCustomToolHostExec)), nil
+	}
+	network := normalizeSandboxNetwork(spec.SandboxNetwork)
+	if network == sbNetwork && !sbNetworkReady() {
+		return actool.Errorf(fmt.Sprintf("专用内网网络 %s 未配置（net-setup.sh）；可改用 sandbox_network=none（全隔离）", sbNetwork)), nil
+	}
 	var sessionEnv []string
 	if tc != nil {
-		if tc.WorkingDir != "" {
-			workDir = tc.WorkingDir
-		}
 		sessionEnv = tc.Env
 	}
-	body, err := execPython(ctx, interp, key, spec.Code, params, workDir, sessionEnv, timeoutOr(spec.TimeoutMs, 120000))
+	log.Printf("[custom-tool][audit] script 执行 key=%s channel=sandbox network=%s", key, network)
+	body, err := execPythonSandboxed(ctx, spec.Code, params, sessionEnv, timeout, network)
 	if err != nil {
 		return actool.Errorf(err.Error()), nil
 	}
@@ -437,6 +478,57 @@ func execPython(ctx context.Context, interp, key, code string, params map[string
 	return body, nil
 }
 
+// execPythonSandboxed 与 execPython 语义对齐（V-01 加固）：代码写入宿主临时目录后
+// 只读挂载进沙箱容器执行；参数 JSON 走 stdin（docker run -i），标量参数镜像为
+// TOOL_<NAME> 环境变量。超时上限 10 分钟（与测试接口外层硬顶一致），超时强杀容器。
+func execPythonSandboxed(ctx context.Context, code string, params map[string]any, sessionEnv []string, timeout time.Duration, network string) (string, error) {
+	if timeout <= 0 || timeout > 10*time.Minute {
+		timeout = 10 * time.Minute
+	}
+	tmpDir, err := os.MkdirTemp("", "artex-tool-")
+	if err != nil {
+		return "", fmt.Errorf("创建临时目录失败: %w", err)
+	}
+	defer os.RemoveAll(tmpDir)
+	scriptPath := filepath.Join(tmpDir, "tool.py")
+	if err := os.WriteFile(scriptPath, []byte(code), 0o644); err != nil {
+		return "", fmt.Errorf("写入脚本失败: %w", err)
+	}
+	// 挂载点需对容器内 nobody(65534) 可穿越/可读（教训同 sbRun：0700 会 Permission denied）。
+	if err := os.Chmod(tmpDir, 0o755); err != nil {
+		return "", fmt.Errorf("设置挂载点权限失败: %w", err)
+	}
+
+	envPairs := append([]string{}, sessionEnv...)
+	for k, v := range params {
+		if sv, ok := scalarStr(v); ok {
+			envPairs = append(envPairs, "TOOL_"+strings.ToUpper(k)+"="+sv)
+		}
+	}
+	pj, _ := json.Marshal(params)
+
+	name := fmt.Sprintf("artex-tool-%d", time.Now().UnixNano()%1_000_000)
+	runCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	cmd := exec.CommandContext(runCtx, "docker", sandboxToolArgs(name, tmpDir, network, envPairs)...)
+	cmd.Stdin = bytes.NewReader(pj)
+	stdoutBuf := &strings.Builder{}
+	stderrBuf := &strings.Builder{}
+	cmd.Stdout = &capWriter{b: stdoutBuf, cap: sbOutCap}
+	cmd.Stderr = &capWriter{b: stderrBuf, cap: sbOutCap}
+	err = cmd.Run()
+	body := stdoutBuf.String() + stderrBuf.String()
+	if runCtx.Err() == context.DeadlineExceeded {
+		killCtx, killCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		_ = exec.CommandContext(killCtx, "docker", "kill", name).Run()
+		killCancel()
+		body += "\n... [超时终止] ..."
+	} else if err != nil {
+		body += "\n[exit: " + err.Error() + "]"
+	}
+	return body, nil
+}
+
 // ---------- http:原生请求 + 代理 ----------
 
 func (s *Server) runHTTPTool(ctx context.Context, execRaw json.RawMessage, params map[string]any, tc *actool.ToolContext) (actool.Result, error) {
@@ -449,6 +541,11 @@ func (s *Server) runHTTPTool(ctx context.Context, execRaw json.RawMessage, param
 	rawURL := renderTemplate(spec.URL, params, identity)
 	if strings.TrimSpace(rawURL) == "" {
 		return actool.Errorf("http url 为空"), nil
+	}
+	// V-02 加固：http 工具是 LLM agent 可携带参数触发的出网面，拒绝回环与云元数据
+	// 目标（RFC1918 内网放行——渗透测试目标天然在内网；总开关 ARTEX_OUTBOUND_UNRESTRICTED=1）。
+	if err := guardOutboundURL(rawURL, outboundScopeNoLoopback); err != nil {
+		return actool.Errorf(err.Error()), nil
 	}
 	log.Printf("[custom-tool][audit] http 执行: %s %s", method, rawURL)
 	var bodyReader io.Reader

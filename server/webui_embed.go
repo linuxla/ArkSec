@@ -18,6 +18,12 @@ import (
 //go:embed all:webui/dist
 var webuiDist embed.FS
 
+// inlineScriptHashes 扫描内嵌前端（审计加固 V-06）：CSP script-src 的内联脚本
+// hash 白名单。webui_stub.go 的非 embed 版本返回 nil → CSP 回退 'unsafe-inline'。
+func inlineScriptHashes() []string {
+	return extractInlineScriptHashes(webuiDist, "webui/dist")
+}
+
 // webuiHandler serves the embedded SPA. Public (no JWT) — auth is enforced
 // client-side and on /api. Serves the exported per-route index.html files and
 // falls back to index.html so client-side routing still resolves unknown paths.

@@ -60,6 +60,8 @@ jobs:
           ARTEX_COMPRESS: "0"
           ARTEX_PACKAGE: "1"
           ARTEX_PACKAGE_DIR: dist
+          # V-05 加固：公钥编译期注入（secret 未配置时为空 → 与旧行为一致）。
+          ARTEX_UPDATE_PUBKEY: ${{ secrets.ARTEX_UPDATE_PUBKEY }}
         run: |
           ./build.sh --target "${ARTEX_TARGET_OS}/${ARTEX_TARGET_ARCH}"
       - name: Smoke test Linux amd64 binary
@@ -81,6 +83,11 @@ jobs:
     needs: binaries
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4 # V-05：签名需要 sumsign 与 Go 工具链
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26"
+          cache: false
       - uses: actions/download-artifact@v4
         with:
           pattern: pkg-*
@@ -89,11 +96,20 @@ jobs:
       - name: Generate checksums
         working-directory: dist
         run: sha256sum *.zip > SHA256SUMS
+      # V-05 加固：ed25519 签名 SHA256SUMS → SHA256SUMS.ed25519。需先在仓库
+      # secrets 配置 ARTEX_ED25519_SEED（由 `go run ./cmd/sumsign keygen` 生成一次，
+      # 对应公钥 ARTEX_UPDATE_PUBKEY 供 build.sh 注入）。未配置 seed 时跳过签名，
+      # 升级链退化为 SHA256 同源校验（与旧行为一致）。
+      - name: Sign SHA256SUMS (ed25519)
+        if: ${{ env.ARTEX_ED25519_SEED != '' }}
+        env:
+          ARTEX_ED25519_SEED: ${{ secrets.ARTEX_ED25519_SEED }}
+        run: go run ./cmd/sumsign sign -seed "$ARTEX_ED25519_SEED" -in dist/SHA256SUMS -out dist/SHA256SUMS.ed25519
       - uses: softprops/action-gh-release@v2
         with:
           files: |
             dist/*.zip
-            dist/SHA256SUMS
+            dist/SHA256SUMS*
           generate_release_notes: true
 
   # ④ 多架构镜像 → 推 Docker Hub（复用 binaries 编好的 Linux 二进制，

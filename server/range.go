@@ -63,8 +63,11 @@ func (s *Server) rangeUp(w http.ResponseWriter, r *http.Request) {
 	}
 	image := strings.TrimSpace(in.Image)
 	port := in.Port
-	if image != "" && strings.ContainsAny(image, " \t;&|$`") {
-		writeErr(w, 400, "image 必须为本地镜像名（不含 shell 元字符）")
+	// V-04 加固：额外拒绝 "-" 前缀——image 作为最后一个 argv 追加进 docker run，
+	// 以 "-" 开头会被 docker 解析成自身选项（参数注入面）。单 token 约束下当前
+	// 不可利用，此处是防御深度：未来参数顺序重构时不再依赖「image 在末尾」。
+	if image != "" && (strings.HasPrefix(image, "-") || strings.ContainsAny(image, " \t;&|$`")) {
+		writeErr(w, 400, "image 必须为本地镜像名（不含 shell 元字符，且不能以 - 开头）")
 		return
 	}
 	if port < 0 || port > rangePortMax {
@@ -348,7 +351,8 @@ func (s *Server) filterProjectImages(st *db.AuditStore, projectID int64, cands [
 func (s *Server) rangeImageDelete(w http.ResponseWriter, r *http.Request) {
 	st := s.auditStore()
 	name := strings.TrimSpace(r.URL.Query().Get("name"))
-	if name == "" || strings.ContainsAny(name, " \t\n;&|") {
+	// V-04 加固：与 range/up 同口径，拒绝 "-" 前缀（docker rmi 选项注入面）。
+	if name == "" || strings.HasPrefix(name, "-") || strings.ContainsAny(name, " \t\n;&|") {
 		writeErr(w, 400, "缺少或非法的镜像名参数 name")
 		return
 	}

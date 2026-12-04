@@ -2062,6 +2062,12 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 	var lastErr string
 	emptyOK := false
 	for _, c := range candidates {
+		// V-02 加固：LLM 端点仅拦云元数据/链路本地；回环与内网放行（本机 ollama、
+		// 内网 vLLM 是常见自托管用法）。总开关 ARTEX_OUTBOUND_UNRESTRICTED=1。
+		if err := guardOutboundURL(c.url, outboundScopeMetadataOnly); err != nil {
+			lastErr = err.Error()
+			continue
+		}
 		httpReq, err := http.NewRequestWithContext(r.Context(), http.MethodGet, c.url, nil)
 		if err != nil {
 			lastErr = "构建请求失败: " + err.Error()

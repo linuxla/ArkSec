@@ -192,6 +192,8 @@ func (d *DB) ListTaskArchives(search, state string, page, size int) (TaskArchive
 	}
 	search = strings.TrimSpace(search)
 	state = strings.TrimSpace(state)
+	// V-10 加固：$1 参数化无注入，但 % / _ 会改变 ILIKE 匹配语义，统一按字面匹配。
+	search = escapeLike(search)
 	where := `WHERE ($1='' OR task_id::text ILIKE '%'||$1||'%' OR task_name ILIKE '%'||$1||'%' OR task_description ILIKE '%'||$1||'%')
 AND ($2='' OR state=$2)`
 	var out TaskArchivePage

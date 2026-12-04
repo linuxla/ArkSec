@@ -69,21 +69,32 @@ export function UpdateCard() {
     check(true);
   }, [check]);
 
-  // 轮询 /api/health 直到版本号变化。
+  // 轮询 /api/health 直到 build 指纹变化。
   //
   // 判据必须是"版本变了"而不是"能连上了"：换装过程中旧版本会短暂地重新起来一次
   // （那一次只负责把 artex.new 换上去然后立刻退出），只看连通性会误判成功。
-  const waitForNewVersion = React.useCallback(async (fromVersion: string) => {
+  // V-11 加固：/api/health 不再暴露明文版本号，改比不可逆的 build 指纹
+  // （sha256 前 16 位），对"版本变化检测"这一用途完全够用。
+  const waitForNewVersion = React.useCallback(async () => {
     setRestarting(true);
+    // 进入等待时后端仍在运行（staged / 回滚确认都发生在换装之前），此刻取到的
+    // build 即旧版基线。
+    let baseline = "";
+    try {
+      const r0 = await fetch("/api/health", { cache: "no-store" });
+      if (r0.ok) baseline = ((await r0.json()) as { build?: string }).build ?? "";
+    } catch {
+      // 取不到基线（后端已重启）：退化为以"能读到非空指纹"为成功判据。
+    }
     const deadline = Date.now() + RESTART_TIMEOUT_MS;
     while (Date.now() < deadline) {
       await sleep(2000);
       try {
         const r = await fetch("/api/health", { cache: "no-store" });
         if (r.ok) {
-          const j = (await r.json()) as { version?: string };
-          if (j.version && j.version !== fromVersion) {
-            toast.success(`已更新到 ${j.version}，正在重新加载页面`);
+          const j = (await r.json()) as { build?: string };
+          if (j.build && j.build !== baseline) {
+            toast.success("已更新，正在重新加载页面");
             await sleep(800);
             window.location.reload();
             return;
@@ -100,7 +111,7 @@ export function UpdateCard() {
   // 订阅更新进度。SSE 不走 Next 的 /api 重写（那层会缓冲，事件推不出来）。
   // sseUrl 现为异步（先换短时效 ticket），openStream 变为 async。
   const openStream = React.useCallback(
-    async (fromVersion: string): Promise<EventSource | null> => {
+    async (): Promise<EventSource | null> => {
       const es = new EventSource(await sseUrl("/api/update/stream"));
       es.onmessage = (ev) => {
         let p: UpdateProgress;
@@ -118,7 +129,7 @@ export function UpdateCard() {
         }
         if (p.phase === "staged") {
           es.close();
-          void waitForNewVersion(fromVersion);
+          void waitForNewVersion();
         }
       };
       es.onerror = () => {
@@ -133,7 +144,6 @@ export function UpdateCard() {
 
   const doUpdate = async () => {
     if (!info) return;
-    const from = info.current;
     const ok = window.confirm(
       `确定更新到 ${info.latest}？\n\n` +
         "更新会重启程序，正在运行的任务会被中断。\n" +
@@ -146,7 +156,7 @@ export function UpdateCard() {
 
     setBusy(true);
     setProgress({ phase: "downloading", percent: 0, message: "准备中…" });
-    const es = await openStream(from);
+    const es = await openStream();
     api.applyUpdate().catch((e) => {
       es?.close();
       setBusy(false);
@@ -163,13 +173,12 @@ export function UpdateCard() {
       )
     )
       return;
-    const from = info.current;
     setBusy(true);
     api
       .rollbackUpdate()
       .then(() => {
         toast.success("已切换到上一版本，正在重启…");
-        void waitForNewVersion(from);
+        void waitForNewVersion();
       })
       .catch((e) => {
         setBusy(false);

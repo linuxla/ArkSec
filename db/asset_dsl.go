@@ -300,7 +300,7 @@ func (b *whereBuilder) buildLeaf(e Expr) (string, error) {
 
 	// bare-text: OR across all text fields + arrays
 	if f == "" {
-		p := b.next("%" + e.Value + "%")
+		p := b.next("%" + escapeLike(e.Value) + "%")
 		var parts []string
 		for _, col := range fullTextCols {
 			parts = append(parts, col+" ILIKE "+p)
@@ -354,7 +354,7 @@ func (b *whereBuilder) buildLeaf(e Expr) (string, error) {
 		case "!=":
 			return "NOT (" + b.next(e.Value) + " = ANY(" + col + "))", nil
 		case "=":
-			p := b.next("%" + e.Value + "%")
+			p := b.next("%" + escapeLike(e.Value) + "%")
 			return "EXISTS (SELECT 1 FROM unnest(" + col + ") t(v) WHERE v ILIKE " + p + ")", nil
 		default:
 			return "", fmt.Errorf("数组字段 %s 不支持运算符 %s", f, e.Op)
@@ -365,11 +365,11 @@ func (b *whereBuilder) buildLeaf(e Expr) (string, error) {
 	if col, ok := knownStringFields[f]; ok {
 		switch e.Op {
 		case "=":
-			return col + " ILIKE " + b.next("%"+e.Value+"%"), nil
+			return col + " ILIKE " + b.next("%"+escapeLike(e.Value)+"%"), nil
 		case "==":
 			return col + " = " + b.next(e.Value), nil
 		case "!=":
-			return col + " NOT ILIKE " + b.next("%"+e.Value+"%"), nil
+			return col + " NOT ILIKE " + b.next("%"+escapeLike(e.Value)+"%"), nil
 		default:
 			return "", fmt.Errorf("字符串字段 %s 不支持运算符 %s", f, e.Op)
 		}

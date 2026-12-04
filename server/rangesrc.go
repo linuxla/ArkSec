@@ -310,11 +310,38 @@ func (s *Server) srcBuildRun(job *srcBuildJob, dir, pkg, tag string, port int, v
 	log.Printf("[range] 源码构建靶场就绪 %s（%s → %s）", name, image, target)
 }
 
+// rangeBuildNetwork 返回靶场镜像构建期（RUN 指令）的网络模式（V-03 加固）：
+// ARTEX_RANGE_BUILD_NETWORK=none|bridge|host|artex-sandbox，留空保持 docker 默认。
+// 默认不禁网：靶场构建需要拉取 pip/npm/maven 依赖（换国内源同理）；需要收紧
+// 构建期出网的部署显式选择 none 或 artex-sandbox（RFC1918，需 net-setup.sh）。
+func rangeBuildNetwork() string {
+	v := strings.ToLower(strings.TrimSpace(os.Getenv("ARTEX_RANGE_BUILD_NETWORK")))
+	switch v {
+	case "", "default":
+		return ""
+	case "none", "bridge", "host", sbNetwork:
+		return v
+	default:
+		log.Printf("[range] 未知 ARTEX_RANGE_BUILD_NETWORK=%q，忽略（docker 默认网络）", v)
+		return ""
+	}
+}
+
 // srcDockerBuild 执行 docker build，输出流式写入 job 日志。
+// 构建期网络边界由 ARTEX_RANGE_BUILD_NETWORK 决定（见 rangeBuildNetwork），
+// 实际生效值写进 job 日志，让每次构建的网络策略可见可审计。
 func srcDockerBuild(image, ctxDir string, job *srcBuildJob) error {
 	ctx, cancel := context.WithTimeout(context.Background(), srcBuildTimeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "docker", "build", "-t", image, ctxDir)
+	args := []string{"build"}
+	policy := "docker 默认（RUN 可出网，满足依赖拉取）"
+	if buildNet := rangeBuildNetwork(); buildNet != "" {
+		args = append(args, "--network", buildNet)
+		policy = buildNet
+	}
+	args = append(args, "-t", image, ctxDir)
+	job.logf("构建网络策略: %s", policy)
+	cmd := exec.CommandContext(ctx, "docker", args...)
 	lw := &srcLogWriter{job: job}
 	cmd.Stdout = lw
 	cmd.Stderr = lw

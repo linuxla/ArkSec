@@ -13,6 +13,10 @@
 #   ARTEX_OUTPUT_DIR=dist             Directory for default binary paths.
 #   ARTEX_PACKAGE=1                   Create a zip archive for each target.
 #   ARTEX_PACKAGE_DIR=dist            Directory for release archives.
+#   ARTEX_UPDATE_PUBKEY=<hex>         ed25519 公钥：编译期注入 selfupdate.PubKeyHex，
+#                                     配合 ARTEX_UPDATE_REQUIRE_SIGNATURE=1 强制升级验签（V-05）。
+#   ARTEX_ED25519_SEED=<hex>          ed25519 私钥 seed：对 SHA256SUMS 签名产出
+#                                     SHA256SUMS.ed25519（仅发布机/CI 设置，私钥永不入库）。
 #   ARTEX_COMPRESS=off                UPX mode: off, auto, or required.
 #   ARTEX_UPX_ARGS="--best --lzma"    Arguments passed to UPX.
 #   ARTEX_SKIP_FRONTEND=1             Reuse server/webui/dist (for CI artifact builds).
@@ -236,7 +240,7 @@ build_target() {
   go build \
     -tags embedui \
     -trimpath \
-    -ldflags "-s -w -buildid= -X main.version=${ARTEX_BUILD_VERSION}" \
+    -ldflags "-s -w -buildid= -X main.version=${ARTEX_BUILD_VERSION} -X github.com/Autumn-27/artex/selfupdate.PubKeyHex=${ARTEX_UPDATE_PUBKEY:-}" \
     -o "$output" \
     ./cmd/artex
 
@@ -260,6 +264,25 @@ write_checksums() {
   ok "校验文件：$checksum_file"
 }
 
+# sign_checksums 用 ed25519 seed 对 SHA256SUMS 签名，产出 SHA256SUMS.ed25519
+# （审计加固 V-05）。seed 仅在发布机/CI 环境设置；未设置时跳过并提示（升级链
+# 退化为 SHA256 同源校验）。签名格式为 64 字节签名的十六进制，
+# selfupdate.decodeSignature 兼容。
+sign_checksums() {
+  [ "$ARTEX_PACKAGE" = "1" ] || return 0
+  if [ -z "${ARTEX_ED25519_SEED:-}" ]; then
+    info "未设置 ARTEX_ED25519_SEED，跳过 SHA256SUMS.ed25519 签名（建议：go run ./cmd/sumsign keygen）"
+    return 0
+  fi
+  sums="$ARTEX_PACKAGE_DIR/SHA256SUMS"
+  [ -f "$sums" ] || return 0
+  if ! go run ./cmd/sumsign sign -seed "$ARTEX_ED25519_SEED" -in "$sums" -out "$ARTEX_PACKAGE_DIR/SHA256SUMS.ed25519"; then
+    warn "SHA256SUMS 签名失败（继续产出未签名的 Release）"
+    return 0
+  fi
+  ok "已签名：$ARTEX_PACKAGE_DIR/SHA256SUMS.ed25519"
+}
+
 mkdir -p "$ARTEX_OUTPUT_DIR"
 if [ "$ARTEX_PACKAGE" = "1" ]; then mkdir -p "$ARTEX_PACKAGE_DIR"; fi
 
@@ -276,5 +299,6 @@ done
 
 if [ "$ARTEX_PACKAGE" = "1" ]; then
   write_checksums
+  sign_checksums
   info "Release 包已生成于：$ARTEX_PACKAGE_DIR"
 fi

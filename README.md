@@ -161,6 +161,8 @@ cd ArkSec
 
 脚本会引导你填写数据库连接（PostgreSQL）→ 生成 `config.json` → 用 `go` 编译内嵌前端的单二进制 → 启动。
 
+> **审计引擎已内置**：仓库 `bin/` 随附 gitleaks / osv-scanner / opengrep 三个 Linux 引擎二进制（版本与脚本内置默认值一致），安装时优先本地复用并做冒烟校验，损坏或缺失才走在线下载。弱网环境可设 `ARTEX_GH_MIRROR=https://gh-proxy.com/`（或同类镜像前缀）走代理下载；手动更新引擎时下载对应版本二进制覆盖 `bin/` 下同名文件即可。
+
 装好后打开 **http://localhost:8787**（首次进入 `/setup` 设置管理员密码）。
 
 远程 MCP 可在系统设置中选择 `http`（Streamable HTTP）或 `sse`（旧版 SSE）。
@@ -228,6 +230,14 @@ ARTEX_TARGETS=linux/amd64,windows/amd64 ./build.sh --release
 如需配置更新令牌（仅私有仓库），把 `ARTEX_UPDATE_GITHUB_TOKEN` 导出到运行 artex 的进程环境即可。
 
 需要先在本仓库发布非 draft、非 prerelease 的正式 Release，并附上 `artex-<版本>-<os>-<arch>.zip` 和 `SHA256SUMS`，页面才能提供可安装更新。仓库里只有源码时还不能在线升级。现有 Release 工作流会在推送 `v*` tag 时为当前仓库生成这些附件。
+
+#### 发布者：启用升级签名（可选但推荐）
+
+默认升级链 = GitHub HTTPS + `SHA256SUMS` 同源校验；启用 ed25519 签名后可拦截「仓库写权限被盗 → 替换二进制与校验和」的场景：
+
+1. 本地执行一次 `go run ./cmd/sumsign keygen`，得到 `ARTEX_ED25519_SEED`（私钥 seed）与 `ARTEX_UPDATE_PUBKEY`（公钥）；
+2. 两个值分别配到 GitHub 仓库 Secrets；工作流会用 seed 签名 `SHA256SUMS` 产出 `SHA256SUMS.ed25519`，`build.sh` 会把公钥编译进二进制；
+3. 部署侧把 `ARTEX_UPDATE_REQUIRE_SIGNATURE=1` 写进运行环境，升级时强制验签，缺失/不匹配的签名一律拒绝。私钥永不入库、不下发。
 
 ### 方式一：页面一键更新（推荐）
 

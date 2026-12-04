@@ -86,6 +86,7 @@ func run() int {
 	// surface which config file the binary reads (absolute, so `go run`'s relative
 	// "config.json" — resolved against the CWD — is unambiguous).
 	cfgPath := config.Path()
+	config.TightenConfigPerms() // 审计加固 V-12：含数据库口令的配置文件权限兜底
 	if abs, e := filepath.Abs(cfgPath); e == nil {
 		cfgPath = abs
 	}
@@ -239,5 +240,11 @@ func logSecurityPosture() {
 	log.Printf("[security] 可信代理=%s 额外跨域来源=%s",
 		val("ARTEX_TRUSTED_PROXIES", "127.0.0.1/32,::1/128"),
 		val("ARTEX_ALLOWED_ORIGINS", "(仅同源+本地回环)"),
+	)
+	// V-01/V-02/V-03 加固后的三个运营开关，一屏可见。
+	log.Printf("[security] 出网防护=%s 自定义工具宿主执行=%s 靶场构建网络=%s",
+		val("ARTEX_OUTBOUND_UNRESTRICTED", "on(拦云元数据；自定义工具另拦回环)"),
+		val("ARTEX_CUSTOM_TOOL_HOST_EXEC", "off(script 工具默认 docker 沙箱)"),
+		val("ARTEX_RANGE_BUILD_NETWORK", "docker默认(RUN 可出网)"),
 	)
 }

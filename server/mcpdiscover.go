@@ -32,11 +32,19 @@ func connectMCP(ctx context.Context, m *db.MCPServer) (mcpClient, error) {
 		if m.URL == "" {
 			return nil, fmt.Errorf("http 传输缺少 URL")
 		}
+		// V-02 加固：MCP/资产数据源 URL 属管理员配置的出网目标，拦云元数据/链路
+		// 本地；回环放行（本机 MCP 网关是常见部署）。
+		if err := guardOutboundURL(m.URL, outboundScopeMetadataOnly); err != nil {
+			return nil, err
+		}
 		// env map doubles as HTTP headers (e.g. Authorization).
 		return mcphttp.New(ctx, m.Name, m.URL, jsonStrMap(m.Env), m.Insecure)
 	case "sse":
 		if m.URL == "" {
 			return nil, fmt.Errorf("sse 传输缺少 URL")
+		}
+		if err := guardOutboundURL(m.URL, outboundScopeMetadataOnly); err != nil {
+			return nil, err
 		}
 		return mcphttp.NewSSE(ctx, m.Name, m.URL, jsonStrMap(m.Env), m.Insecure)
 	default:

@@ -160,6 +160,46 @@ func sbDockerArgs(name, hostDir, network, target string) []string {
 	return args
 }
 
+// sandboxToolArgs 构造自定义工具 script 的 docker run 参数（V-01 加固：script 工具
+// 默认进沙箱）。与 sbDockerArgs 同级隔离：只读 rootfs / cap-drop=ALL / 非 root /
+// 资源限额；差异点：-i 透传 stdin（参数 JSON）、envPairs 显式注入（TOOL_* 与会话
+// 代理 env）、网络由调用方归一化（none | artex-sandbox）。用户输入一律不进 argv。
+func sandboxToolArgs(name, hostDir, network string, envPairs []string) []string {
+	args := []string{
+		"run", "--rm", "-i", "--name", name,
+		"--memory=512m", "--memory-swap=512m", "--cpus=1", "--pids-limit=64",
+		"--read-only", "--tmpfs", "/tmp:rw,size=64m,noexec",
+		"--cap-drop=ALL", "--security-opt", "no-new-privileges",
+		"--user", "65534",
+		"--network", network,
+		"-v", hostDir + ":/task:ro",
+	}
+	for _, e := range envPairs {
+		// 只接受显式 K=V：防止裸变量名被 docker 解释成「透传宿主同名环境变量」。
+		if e == "" || !strings.Contains(e, "=") || strings.ContainsAny(e, "\x00") {
+			continue
+		}
+		args = append(args, "--env", e)
+	}
+	args = append(args, sbImage, "python", "/task/tool.py")
+	return args
+}
+
+// normalizeSandboxNetwork 归一化 script 工具的沙箱网络取值：默认 none（全隔离，
+// 任何 Docker 环境可用），显式 intranet → 专用网络 artex-sandbox（RFC1918 出联，
+// 需 net-setup.sh）；未知取值按 none 并记录日志。
+func normalizeSandboxNetwork(v string) string {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "intranet":
+		return sbNetwork
+	case "", "none":
+		return "none"
+	default:
+		log.Printf("[custom-tool] 未知 sandbox_network=%q，按 none 处理", v)
+		return "none"
+	}
+}
+
 // sbVerdictFromOutput 机器判定：只认脚本显式输出的标记行。
 //   - EXPLOIT_CONFIRMED[: 证据] → 攻击成功坐实；
 //   - EXPLOIT_FAILED[: 原因]  → 明确未复现；

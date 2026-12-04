@@ -1,11 +1,16 @@
 package server
 
 import (
+	"crypto/sha256"
+	"encoding/base64"
+	"fmt"
+	"io/fs"
 	"log"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -83,14 +88,86 @@ func allowIframeEmbedding() bool {
 }
 
 // effectiveCSP returns the CSP matching the current embedding switch.
+// 审计加固 V-06：内嵌前端就绪时，把 script-src 的 'unsafe-inline' 收紧为内联
+// 脚本的 sha256 白名单（静态导出产物固定，启动时扫描 embed.FS 即可，无需改构建
+// 流水线）。提取失败 / 为空（含非 embed 构建）保持 'unsafe-inline'——宁可放宽也
+// 不冒白屏风险。注意 CSP3 规则：'unsafe-inline' 与 hash 并存时 hash 被忽略，
+// 因此收紧时必须同时移除 'unsafe-inline'。
 func effectiveCSP() string {
 	cspOnce.Do(func() {
 		cspValue = contentSecurityPolicy
 		if allowIframeEmbedding() {
 			cspValue = strings.Replace(cspValue, "frame-ancestors 'none'", "frame-ancestors 'self'", 1)
 		}
+		if hashes := inlineScriptHashes(); len(hashes) > 0 {
+			withHashes := strings.Replace(cspValue, "script-src 'self' 'unsafe-inline'; ",
+				"script-src 'self' "+strings.Join(hashes, " ")+"; ", 1)
+			if withHashes != cspValue {
+				cspValue = withHashes
+				log.Printf("[security] CSP 已收紧：script-src 使用 %d 个内联脚本 hash 白名单（V-06）", len(hashes))
+			}
+		} else {
+			log.Printf("[security] CSP 维持 script-src 'unsafe-inline'（未取得内联脚本 hash，V-06 回退）")
+		}
 	})
 	return cspValue
+}
+
+var reScriptOpenTag = regexp.MustCompile(`(?is)<script\b[^>]*>`)
+
+// extractInlineScriptHashes 扫描 root 下全部 .html，收集无 src 的内联 <script>
+// 内容的 sha256 指纹（CSP3 语法 'sha256-<base64>'）。ld+json 等 JSON 类 script
+// 不会被执行，跳过；任何结构异常直接放弃（返回 nil），由上层回退 'unsafe-inline'。
+// hash 与浏览器解析的是同一份字节（原样截取），空白差异不会出现。
+func extractInlineScriptHashes(fsys fs.FS, root string) []string {
+	if fsys == nil {
+		return nil
+	}
+	seen := map[string]struct{}{}
+	var hashes []string
+	add := func(content string) {
+		sum := sha256.Sum256([]byte(content))
+		h := "'sha256-" + base64.StdEncoding.EncodeToString(sum[:]) + "'"
+		if _, ok := seen[h]; !ok {
+			seen[h] = struct{}{}
+			hashes = append(hashes, h)
+		}
+	}
+	err := fs.WalkDir(fsys, root, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d == nil || d.IsDir() || !strings.HasSuffix(p, ".html") {
+			return nil
+		}
+		data, rerr := fs.ReadFile(fsys, p)
+		if rerr != nil {
+			return nil
+		}
+		html := string(data)
+		for _, m := range reScriptOpenTag.FindAllStringIndex(html, -1) {
+			tag := html[m[0]:m[1]]
+			// 外链脚本（src=...）不需要 hash；JSON 数据块不执行。
+			if strings.Contains(tag, " src=") {
+				continue
+			}
+			if lt := strings.Index(tag, "type="); lt >= 0 && strings.Contains(strings.ToLower(tag[lt:]), "json") {
+				continue
+			}
+			rel := html[m[1]:]
+			end := strings.Index(rel, "</script>")
+			if end < 0 {
+				return fmt.Errorf("script 标签未闭合: %s", p) // 结构异常 → 全量回退
+			}
+			add(rel[:end])
+		}
+		return nil
+	})
+	if err != nil {
+		log.Printf("[security] 内联脚本 hash 提取失败，CSP 回退 'unsafe-inline': %v", err)
+		return nil
+	}
+	return hashes
 }
 
 // ---------- 请求体大小上限（审计修复 M-6）----------

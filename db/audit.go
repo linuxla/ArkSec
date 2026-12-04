@@ -202,7 +202,7 @@ func (s *AuditStore) ListProjects(f AuditProjectFilter) ([]*AuditProject, int, e
 	where := []string{"1=1"}
 	args := []any{}
 	if q := strings.TrimSpace(f.Q); q != "" {
-		args = append(args, "%"+q+"%")
+		args = append(args, "%"+escapeLike(q)+"%")
 		where = append(where, fmt.Sprintf("(name ILIKE $%d OR repo_url ILIKE $%d OR description ILIKE $%d)", len(args), len(args), len(args)))
 	}
 	if f.Status != "" {
@@ -976,7 +976,7 @@ func (s *AuditStore) ListVulns(f AuditVulnFilter) ([]*AuditVuln, int, error) {
 	where := []string{auditScopeSQL}
 	args := []any{}
 	if q := strings.TrimSpace(f.Q); q != "" {
-		args = append(args, "%"+q+"%")
+		args = append(args, "%"+escapeLike(q)+"%")
 		where = append(where, fmt.Sprintf("(v.title ILIKE $%d OR v.file_path ILIKE $%d OR v.vuln_no ILIKE $%d)", len(args), len(args), len(args)))
 	}
 	if f.Severity != "" {

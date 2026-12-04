@@ -2,6 +2,8 @@ package server
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -50,6 +52,11 @@ type Server struct {
 	jwtKey   []byte // HS256 signing key loaded from / generated into dataDir/jwt.key
 	keyDir   string // directory holding jwt.key (project base dir, NOT the workspace)
 	loginLim *loginLimiter
+	// tokenGen 是会话吊销代际（审计加固 V-08）：持久化于 settings 表，写入 JWT 的
+	// gen claim 并在验证时比对——「吊销全部会话」只需代际 +1。旧格式 token（无
+	// gen claim）按 0 处理，未吊销时依然有效，保持向后兼容。
+	tokenGen       int64
+	tokenGenLoaded bool
 
 	// concMu serializes concurrency-cap decisions (admission + reconcile) so a
 	// scheduler tick and an HTTP settings change / task creation can't both count
@@ -668,6 +675,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/auth/login", s.authLogin)
 	mux.HandleFunc("POST /api/auth/logout", s.authLogout)
 	mux.HandleFunc("POST /api/auth/change-password", s.authChangePassword)
+	mux.HandleFunc("POST /api/auth/revoke-sessions", s.authRevokeSessions)
 	mux.HandleFunc("POST /api/sse/ticket", s.handleSSETicket)
 
 	mux.HandleFunc("GET /api/health", s.health)
@@ -1054,8 +1062,16 @@ func (s *Server) Handler() http.Handler {
 
 // --- handlers ---
 
+// buildFingerprint 返回版本的不可逆短指纹（审计加固 V-11）：/api/health 免鉴权，
+// 明文版本号可让攻击者精确匹配已知 CVE；改发 sha256 前 16 位。前端只用它判断
+// 「版本是否变化」（更新换装等待），指纹同样满足且不泄露版本。
+func buildFingerprint(version string) string {
+	sum := sha256.Sum256([]byte(version))
+	return hex.EncodeToString(sum[:])[:16]
+}
+
 func (s *Server) health(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, 200, map[string]any{"ok": true, "service": "artex", "version": BuildVersion})
+	writeJSON(w, 200, map[string]any{"ok": true, "service": "artex", "build": buildFingerprint(BuildVersion)})
 }
 
 func (s *Server) stats(w http.ResponseWriter, r *http.Request) {

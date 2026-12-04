@@ -5,12 +5,35 @@ package config
 import (
 	"encoding/json"
 	"fmt"
+	"log"
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 )
+
+// TightenConfigPerms 启动兜底（审计加固 V-12）：config.json 保存数据库口令，
+// 应为 0600。install.sh 创建时已 chmod 600，但手动部署（cp config.example.json）
+// 与异常 umask 可能留下 0644——启动时检测并收紧。Windows 无 POSIX 权限位，跳过
+// （README 提示改用 NTFS ACL 或把部署目录限制给运行账号）。
+func TightenConfigPerms() {
+	if runtime.GOOS == "windows" {
+		return
+	}
+	fi, err := os.Stat(Path())
+	if err != nil {
+		return
+	}
+	if perm := fi.Mode().Perm(); perm != 0o600 {
+		if cerr := os.Chmod(Path(), 0o600); cerr == nil {
+			log.Printf("[config] config.json 权限 %04o → 0600（文件含数据库口令，已收紧）", perm)
+		} else {
+			log.Printf("[config] 警告：config.json 权限 %04o，收紧失败: %v（建议手动 chmod 600）", perm, cerr)
+		}
+	}
+}
 
 // Database is the PostgreSQL connection config. Either set DSN directly, or set
 // the component fields and a DSN is assembled from them.
