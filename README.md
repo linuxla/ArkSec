@@ -239,6 +239,8 @@ ARTEX_TARGETS=linux/amd64,windows/amd64 ./build.sh --release
 2. 两个值分别配到 GitHub 仓库 Secrets；工作流会用 seed 签名 `SHA256SUMS` 产出 `SHA256SUMS.ed25519`，`build.sh` 会把公钥编译进二进制；
 3. 部署侧把 `ARTEX_UPDATE_REQUIRE_SIGNATURE=1` 写进运行环境，升级时强制验签，缺失/不匹配的签名一律拒绝。私钥永不入库、不下发。
 
+> 每个版本的漏洞修复记录（ID、名称、严重性、修复时间）与优化内容统一登记在 [CHANGELOG.md](CHANGELOG.md)；推 `v*` tag 时发布工作流会自动把对应段落写入 GitHub Releases 正文。
+
 ### 方式一：页面一键更新（推荐）
 
 在 **系统配置** 页（侧边栏「系统配置」→ `/system/settings`）的**版本与更新**卡片里，可以直接检查并安装新版本，无需登录服务器。

@@ -96,6 +96,21 @@ jobs:
       - name: Generate checksums
         working-directory: dist
         run: sha256sum *.zip > SHA256SUMS
+      # 从 CHANGELOG.md 提取当前 tag 对应段落作为 Release 正文（记录漏洞修复
+      # ID/名称/严重性/修复时间与优化内容）。找不到对应段落时使用默认说明，
+      # 保证任意 tag 都能出 Release。
+      - name: Extract release notes from CHANGELOG
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          awk -v tag="$TAG" '
+            $0 ~ "^## \\[" tag "\\]" { found=1; next }
+            found && /^## \[/ { exit }
+            found { print }
+          ' CHANGELOG.md > release-notes.md
+          if [ ! -s release-notes.md ]; then
+            echo "本版本详细变更请见 CHANGELOG.md。" > release-notes.md
+          fi
+          cat release-notes.md
       # V-05 加固：ed25519 签名 SHA256SUMS → SHA256SUMS.ed25519。需先在仓库
       # secrets 配置 ARTEX_ED25519_SEED（由 `go run ./cmd/sumsign keygen` 生成一次，
       # 对应公钥 ARTEX_UPDATE_PUBKEY 供 build.sh 注入）。未配置 seed 时跳过签名，
@@ -107,6 +122,7 @@ jobs:
         run: go run ./cmd/sumsign sign -seed "$ARTEX_ED25519_SEED" -in dist/SHA256SUMS -out dist/SHA256SUMS.ed25519
       - uses: softprops/action-gh-release@v2
         with:
+          body_path: release-notes.md
           files: |
             dist/*.zip
             dist/SHA256SUMS*
